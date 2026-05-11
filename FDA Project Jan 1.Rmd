@@ -1,0 +1,327 @@
+## Loading the packages
+
+```{r}
+# Installing and Loading all the required packages for data processing and models execution
+rm(list=ls(all=TRUE))
+install.packages('caret', dependencies = TRUE)
+library(foreign)
+library(dplyr)
+library(plyr)
+library(data.table)
+library(ggplot2)
+library(caTools)
+library(ROCR)
+library(PerformanceAnalytics)
+library(caret)
+library(ResourceSelection)
+library(randomForest)
+library(mlbench)
+library(class)
+library(plotly)
+library(pracma)
+library(kknn)
+library(tidymodels)
+```
+
+#### Function creation to check first n and last n rows of the input
+
+```{r}
+# data table x, usage HeadTail(DT,5)
+HeadTail <- function(x,n){
+  # use rbind() to create a data table/frame comprising the first n and last n
+  # lines, and dots in the middle (which requires setting the names to the same
+  # ones as the input data table/frame), and finally, turn the data table/frame
+  # into a data frame to avoid annoying line number behavior exhibited by data
+  # table
+  tmp <- as.data.frame(rbind(head(x,n), 
+                             setNames(data.frame(t(rep('...', 
+                                                       ncol(x)))), 
+                                      names(x)), 
+                             tail(x,n)))
+  # reset row names
+  row.names(tmp) <- c(1:n, ' ', (nrow(x) - n + 1):nrow(x))
+  # print the reduced data frame
+  print(tmp)
+}
+```
+
+
+### Clean the data
+
+#### Check the Questionnaire Data, and confirm our y
+
+Because we want to find who have high blood pressure, so we will filter only column equal BPQ020 and SEQN, and keep the value of 1 (yes) and 2 (no) to analyze data. BPQ202 means Ever told you had high blood pressure SEQN means Respondent sequence number (We will use this number to merge our data)
+
+```{r}
+high_blood_pressure_dt <-read.xport("C:/Users/ahmed/Downloads/BPQ_I (1).XPT")
+high_blood_pressure_dt <- select(high_blood_pressure_dt,c('SEQN','BPQ020'))
+high_blood_pressure_dt <- high_blood_pressure_dt %>%
+  dplyr::filter(BPQ020==2 | BPQ020==1)
+
+# Modify column names
+colnames(high_blood_pressure_dt) <- c("ID","HighBloodPressure") 
+# change the high blood pressure's data type as factor
+high_blood_pressure_dt$HighBloodPressure <-as.factor(high_blood_pressure_dt$HighBloodPressure)
+HeadTail(high_blood_pressure_dt,5)
+plot(high_blood_pressure_dt$HighBloodPressure, xlab="Ever told you had high blood pressure")
+```
+
+#### After clean up with our Y value, we well clean our x variables.
+
+According to our literature review, we figure out some potential variables that will affect high blood pressure, we will choose these variables as our datasets.
+
+```{r}
+dietary_dt <-data.frame(read.xport("C:/Users/ahmed/Downloads/DR1TOT_I (1).XPT"))
+colnames(dietary_dt)[1] <- "ID"
+HeadTail(dietary_dt,5)
+```
+
+### Preprocess - feature selection
+
+#### Select the variables that relative to the nutritions
+
+```{r}
+# To check the NA value, if there are too many NA values in one column, we will drop it.
+dietary_dt <- dietary_dt[,colSums(is.na(dietary_dt))<1500]
+
+```
+
+#### Calculate the correlation and drop the variables which has high correlation with others and join the two tables drop the na columns to make our data more clean.
+
+```{r}
+
+# Because our topic is evaluating the effect of nutrition intake on hypertensive disease, so we will just select the nutrition data as our variables to model our data.
+dietary_dt <- select(dietary_dt, c("ID", "DR1TKCAL","DR1TPROT","DR1TCARB","DR1TSUGR","DR1TFIBE",
+                               "DR1TTFAT","DR1TCHOL","DR1TATOC","DR1TRET","DR1TVARA",
+                               "DR1TACAR","DR1TBCAR","DR1TCRYP","DR1TLYCO","DR1TLZ",
+                               "DR1TVB1","DR1TVB2","DR1TNIAC","DR1TVB6","DR1TFOLA",
+                               "DR1TCHL","DR1TVB12","DR1TB12A","DR1TVC","DR1TVD",
+                               "DR1TVK","DR1TCALC","DR1TPHOS","DR1TMAGN","DR1TIRON",
+                               "DR1TZINC","DR1TCOPP","DR1TSODI","DR1TPOTA","DR1TSELE",
+                               "DR1TCAFF","DR1TTHEO","DR1TALCO","DR1TMOIS"))
+
+
+# Merge the high blood pressure data and dietary data
+data_set <- dplyr::left_join(high_blood_pressure_dt,dietary_dt, by = 'ID')
+# drop the rows if contains NA
+data_set <- data_set %>% 
+  na.omit()
+
+data_set_for_corr <- select(data_set, -c("HighBloodPressure","ID"))
+corr <- round(cor(data_set_for_corr),2)
+# Modify correlation matrix
+cor_matrix_rm <- corr
+
+cor_matrix_rm[upper.tri(cor_matrix_rm)]<-0
+diag(cor_matrix_rm) <-0
+# Remove highly correlated variables (2 means as the columns of a matrix)
+data_new <- data_set[, !apply(cor_matrix_rm,
+                          2,
+                          function(x) any (abs(x)>0.75))]
+
+# add the "HighBloodPressure" again and prepare for the modeling data
+data_new["HighBloodPressure"]=0
+modeling_data <- data_set[, (colnames(data_set) %in% colnames(data_new))]
+HeadTail(modeling_data,3)
+# verify the rows of the data
+nrow(modeling_data)
+
+```
+
+### Preprogress - Ranking by importance(lvq Learning Vector Quantization)
+
+#### Calculate the importance and combine with our literature review to select more importance variables.
+
+```{r}
+control <- trainControl(method = "repeatedcv", number = 10, repeats = 3)
+model <- train(HighBloodPressure~., data=modeling_data, method ="lvq", preProcess="scale", trControl = control)
+importance <- varImp(model, scale =FALSE)
+print(importance)
+plot(importance)
+
+```
+
+```{r}
+# select the top 8 variables and we will fit into our KNN models
+modeling_data_knn <- select(modeling_data, c("HighBloodPressure",
+                                         "DR1TCAFF",
+                                         "DR1TPHOS",
+                                         "DR1TCARB",
+                                         "DR1TFOLA",
+                                         "DR1TPROT",
+                                         "DR1TATOC",
+                                         "DR1TSELE",
+                                         "DR1TTFAT",
+                                         "DR1TSODI",
+                                         "DR1TIRON"))
+```
+
+### Try modeling - KNN
+
+```{r}
+
+# before we use the KNN, we need to standardize scale to our data
+col <- sapply(modeling_data_knn,is.numeric)
+modeling_data_scale <-copy(modeling_data_knn)
+modeling_data_scale[col] <- lapply(modeling_data_scale[col],scale)
+# set the seed to make the results fixed
+set.seed(8888)
+tr<-sample(1:nrow(modeling_data_scale),nrow(modeling_data_scale) *.8)
+train<-modeling_data_scale[tr, ]
+test<-modeling_data_scale[-tr,]
+
+train.label <- modeling_data_scale[tr, 1]
+test.label <- modeling_data_scale[-tr, 1]
+
+i=1
+k.optm=1
+for (i in seq(1,100,by=2)) {
+  knn.mod <- knn(train=train, test=test, k=i, cl=train.label)
+  k.optm[i] <- 100* sum(test.label == knn.mod)/NROW(test.label)
+  k=i
+  cat(k,'=', k.optm[i],'
+  ')
+  }
+# Accuracy plot
+plot(k.optm, type="b", xlab="K- Value",ylab="Accuracy level")
+```
+
+
+```{r}
+# So we will pick when the k=9 and check the cross validation to make sure that our modeling is not over fitting.
+ctrl <- trainControl(method = "cv", number=10)
+grid <- expand.grid(k=seq(1,100,by=2))
+fit <- train(HighBloodPressure~.,
+             methods="knn",
+             tune_grid = grid,
+             trControl =ctrl,
+             data = train)
+prediction_knn <- predict(fit,newdata = test)
+confusionMatrix(prediction_knn, test$HighBloodPressure)
+```
+
+
+```{r}
+corr_data <- select(modeling_data_knn, c("HighBloodPressure","DR1TCAFF","DR1TFOLA","DR1TCARB","DR1TSODI","DR1TATOC","DR1TSELE"))
+colnames(corr_data) = c("HBP","Caffeine","Folate","Carbohydrate","Sodium","Tocopherol","Selenium")
+corr_data$HBP <- as.numeric(corr_data$HBP)
+test_corr <- cor(corr_data, x=corr_data$HBP)
+test_corr
+# corr_test <- round(cor(modeling_data_knn),2)
+# corrplot <- corrplot(corr_test, method="circle",is.corr = FALSE,diag = FALSE, col = COL2('PRGn', 100),addCoef.col = 'grey')
+# corr_test
+
+```
+
+
+
+```{r}
+#  need to tune the parameters
+library(e1071)
+set.seed(88888)
+modeling_data_knn$HighBloodPressure <- as.factor(modeling_data_knn$HighBloodPressure)
+tr<-sample(nrow(modeling_data_knn),nrow(modeling_data_knn) *.8)
+train<-modeling_data_knn[tr, ]
+test<-modeling_data_knn[-tr,]
+
+model_reg <- svm(HighBloodPressure ~., data = train)
+print(model_reg)
+pred <- predict(model_reg,test)
+confusionMatrix(pred, test$HighBloodPressure)
+
+```
+
+
+#### Feature selection for random foreset models
+
+```{r}
+set.seed(12345)
+control <- rfeControl(functions = rfFuncs, method = "cv", number=10)
+results <- rfe(modeling_data[,-1], modeling_data[,1], rfeControl = control)
+print(results)
+predictors(results)
+plot(results, type=c("g","o"))
+```
+
+### We are trying the logistic models by backwards and forwards selection
+
+```{r}
+# It is our full model
+fullmod <- glm(HighBloodPressure ~., data = modeling_data, family = "binomial")
+summary(fullmod)
+
+# It is our forward selection model, there is none variable at the beginning
+nothing <- glm(HighBloodPressure ~ 1, family = 'binomial', data = modeling_data)
+summary(nothing)
+```
+
+#### Backwards selection
+
+```{r}
+# we use the backward to select the variables
+backwards <- stats::step(fullmod, trace = 0)
+# Check the formula for backwards
+formula(backwards)
+# confirmed the variables after backward selection
+summary(backwards)
+# drop the variables which p-value more than 0.05
+# We will drop "DR1TATOC","DR1TLZ","DR1TSELE"
+backwards_new <-glm(formula = HighBloodPressure ~ DR1TPROT + DR1TCARB + 
+    DR1TRET + DR1TVARA + DR1TACAR + DR1TBCAR + DR1TFOLA + 
+    DR1TCHL + DR1TB12A + DR1TPHOS + DR1TIRON + DR1TPOTA + 
+    DR1TCAFF + DR1TTHEO, family = "binomial", data = modeling_data)
+summary(backwards_new)
+```
+
+#### Forward selection
+
+```{r}
+# Then we do the forward selection to make sure our variables are perfect
+forwards = stats::step(nothing, scope = list(lower = formula(nothing),
+                                      upper = formula(fullmod)),
+                direction = "forward", trace = 0)
+# Check the formula for forward
+formula(forwards)
+# confirmed the variables after forward selection
+summary(forwards)
+# drop the variables which p-value more than 0.05
+# We will drop "DR1TSELE","DR1TATOC"
+forwards_new <- glm(formula = HighBloodPressure ~ DR1TFOLA + DR1TCAFF + DR1TCARB + 
+    DR1TIRON + DR1TB12A + DR1TPROT + DR1TCHL + DR1TPOTA + DR1TTHEO + 
+    DR1TPHOS, family = "binomial", data = modeling_data)
+summary(forwards_new)
+```
+
+#### select the best variables for our model
+
+```{r}
+# compared the variables after backwards and forwards selection
+formula(backwards_new)
+formula(forwards_new)
+# They are consistent, so we will use these variables to training our model and calculate the accuracy
+model_dt <- select(data_set, c("HighBloodPressure","DR1TFOLA","DR1TCAFF","DR1TCARB",
+                               "DR1TIRON","DR1TIRON","DR1TPROT","DR1TCHL","DR1TPOTA",
+                               "DR1TTHEO","DR1TPHOS"))
+HeadTail(model_dt,3)
+```
+
+```{r}
+# model fitting
+subset_model_dt <- sort(sample(nrow(model_dt), nrow(model_dt)*.8))
+train <- model_dt[subset_model_dt,]
+test <- model_dt[-subset_model_dt,]
+train$HighBloodPressure <- as.factor(train$HighBloodPressure)
+test$HighBloodPressure <- as.factor(test$HighBloodPressure)
+logistic <- glm(HighBloodPressure ~., data = train, family = "binomial")
+summary(logistic)
+
+```
+
+```{r}
+# Assessing the predictive ability of the model
+predict_reg <- predict(logistic, test, type = "response")
+# changing probabilities
+predict_reg <- ifelse(predict_reg>=0.5,1,2)
+# evaluating model accuracy
+confusionMatrix(as.factor(predict_reg), as.factor(test$HighBloodPressure))
+```
